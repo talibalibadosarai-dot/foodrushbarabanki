@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+
+    // User Validator
+    function isValidUser(data) {
+      return data.keys().hasAll(['email', 'role', 'createdAt', 'updatedAt']) 
+        && data.email is string && data.email.size() <= 200
+        && data.role is string && (data.role == 'user' || data.role == 'admin')
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserUpdate(data) {
+      return data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      
+      allow create: if isValidId(userId) && isOwner(userId) 
+        && isValidUser(incoming())
+        // Cannot self-assign admin unless they are already an admin (which is impossible on create, so block 'admin' on create unless maybe a backdoor via server)
+        && (incoming().role == 'user');
+
+      allow update: if isValidId(userId) && (
+        isAdmin() ||
+        (
+          isOwner(userId)
+          && isValidUserUpdate(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'address', 'lat', 'lng', 'city', 'updatedAt'])
+        )
+      );
+    }
+
+    // Restaurant Validator
+    function isValidRestaurant(data) {
+      return data.keys().hasAll(['name', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() <= 100
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidRestaurantUpdate(data) {
+      return data.updatedAt == request.time;
+    }
+
+    match /restaurants/{restaurantId} {
+      allow get: if isValidId(restaurantId);
+      allow list: if true; // Public list
+      
+      allow create: if isValidId(restaurantId) && isAdmin() && isValidRestaurant(incoming());
+      allow update: if isValidId(restaurantId) && isAdmin() && isValidRestaurantUpdate(incoming());
+      allow delete: if isValidId(restaurantId) && isAdmin();
+    }
+
+    // Item Validator
+    function isValidItem(data) {
+      return data.keys().hasAll(['restaurantId', 'name', 'price', 'category', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() <= 100
+        && data.price is number
+        && data.category is string && data.category.size() <= 60
+        && data.restaurantId is string && data.restaurantId.size() <= 128
+        && exists(/databases/$(database)/documents/restaurants/$(data.restaurantId))
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+    function isValidItemUpdate(data) {
+      return data.updatedAt == request.time;
+    }
+
+    match /items/{itemId} {
+      allow get: if isValidId(itemId);
+      allow list: if true;
+      
+      allow create: if isValidId(itemId) && isAdmin() && isValidItem(incoming());
+      allow update: if isValidId(itemId) && isAdmin() && isValidItemUpdate(incoming());
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
+    // Order Validator
+    function isValidOrder(data) {
+      return data.keys().hasAll(['userId', 'restaurantId', 'status', 'totalAmount', 'items', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.restaurantId is string && data.restaurantId.size() <= 128
+        && exists(/databases/$(database)/documents/restaurants/$(data.restaurantId))
+        && data.status is string && data.status == 'pending'
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.items is string && data.items.size() <= 10000 // Json stringified array for simplicity and to bypass firestore array limits
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidOrderUpdate(data) {
+      return data.updatedAt == request.time;
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (isOwner(resource.data.userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      
+      allow create: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming());
+      allow update: if isValidId(orderId) && (
+        isAdmin() || // Admins can manage all states
+        (
+          isOwner(existing().userId)
+          && isValidOrderUpdate(incoming())
+          && existing().status == 'pending' // Only allow cancelling if pending
+          && incoming().status == 'cancelled'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+      );
+    }
+    // Recipe Validator
+    function isValidRecipe(data) {
+      return data.keys().hasAll(['title', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() <= 200
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    match /recipes/{recipeId} {
+      allow get: if isValidId(recipeId);
+      allow list: if true;
+      
+      allow create: if isValidId(recipeId) && isAdmin() && isValidRecipe(incoming());
+      allow update: if isValidId(recipeId) && isAdmin() && incoming().updatedAt == request.time;
+      allow delete: if isValidId(recipeId) && isAdmin();
+    }
+  }
+}
